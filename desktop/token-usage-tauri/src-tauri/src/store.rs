@@ -41,6 +41,7 @@ pub struct Store {
     fixture_home: Option<PathBuf>,
     service: String,
     client: reqwest::Client,
+    direct: reqwest::Client,
 }
 #[derive(Debug)]
 pub struct ApiError {
@@ -132,9 +133,14 @@ impl Store {
         if !settings.sources.values().any(|v| *v) {
             settings.sources = model::defaults();
         }
+        let stale_hours = std::mem::take(&mut settings.hours);
         if let Some(s) = settings.snapshot.as_mut() {
+            if s.hours.is_empty() && !stale_hours.is_empty() {
+                s.hours = stale_hours;
+            }
             s.rows
                 .retain(|r| r.date >= model::first() && r.date <= model::today().to_string());
+            s.prune_stale_hours();
             if s.validate().is_err() {
                 settings.snapshot = None;
                 message = "旧版统计格式无法直接迁移，请重新读取本机记录。".into();
@@ -201,13 +207,29 @@ impl Store {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|_| "无法初始化网络。")?,
+            // A stale HTTP_PROXY/HTTPS_PROXY in the launch environment (for example
+            // a VPN app that is not running) would otherwise fail every request.
+            direct: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .no_proxy()
+                .build()
+                .map_err(|_| "无法初始化网络。")?,
         };
         store.save()?;
         Ok(store)
     }
     pub fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&self.inner.lock().unwrap().settings)
-            .map_err(|_| "无法保存本机统计。")?;
+        let mut settings = self.inner.lock().unwrap().settings.clone();
+        // Store hours at top-level settings.hours instead of inside snapshot so
+        // older app versions (where Snapshot has deny_unknown_fields) can still
+        // load settings.json without discarding the user's snapshot.
+        settings.hours = settings
+            .snapshot
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.hours))
+            .unwrap_or_default();
+        let bytes = serde_json::to_vec(&settings).map_err(|_| "无法保存本机统计。")?;
         let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())
             .map_err(|_| "无法创建配置临时文件。")?;
         use std::io::Write;
@@ -285,17 +307,33 @@ impl Store {
         method: reqwest::Method,
     ) -> Result<Value, ApiError> {
         let site = self.inner.lock().unwrap().settings.site.clone();
-        let mut request = self.client.request(method, format!("{site}{path}"));
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.map_err(|_| ApiError {
-            status: 0,
-            message: "暂时无法连接社区，请检查网络后重试。".into(),
-        })?;
+        let url = format!("{site}{path}");
+        let send = |client: &reqwest::Client| {
+            let mut request = client.request(method.clone(), &url);
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            request.send()
+        };
+        let response = match send(&self.client).await {
+            Ok(response) => response,
+            // The configured proxy may be unreachable (e.g. a proxy app that is not
+            // running). Only retry direct on connection failure so post-send timeouts
+            // cannot duplicate non-idempotent POST requests.
+            Err(err) if err.is_connect() => send(&self.direct).await.map_err(|_| ApiError {
+                status: 0,
+                message: "暂时无法连接社区，请检查网络后重试。".into(),
+            })?,
+            Err(_) => {
+                return Err(ApiError {
+                    status: 0,
+                    message: "暂时无法连接社区，请检查网络后重试。".into(),
+                });
+            }
+        };
         let status = response.status();
         let value: Value = response.json().await.map_err(|_| ApiError {
             status: status.as_u16(),
@@ -562,7 +600,7 @@ impl Store {
         match self
             .request(
                 "/api/token-usage/sync",
-                Some(serde_json::to_value(snapshot).map_err(|_| "统计格式无效。")?),
+                Some(serde_json::to_value(snapshot.for_upload()).map_err(|_| "统计格式无效。")?),
                 token.as_deref(),
                 reqwest::Method::POST,
             )
@@ -604,9 +642,11 @@ impl Store {
                 collector: "club-usage@1".into(),
                 captured_at: model::now(),
                 rows: Vec::new(),
+                hours: Vec::new(),
             });
         let first = model::first();
         snapshot.rows.retain(|r| r.date >= first);
+        snapshot.prune_stale_hours();
         snapshot.captured_at = model::now();
         let message = crate::cursor_csv::import(
             &self.path.with_file_name("cursor.sqlite3"),

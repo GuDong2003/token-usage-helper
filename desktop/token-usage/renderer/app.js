@@ -1,4 +1,5 @@
 import { dailyChart } from "./trends.mjs";
+import { renderReport, initReportControls } from "./report.mjs";
 import { mountUpdater } from "./updater.mjs";
 import { DEFAULT_CLIENTS } from "./source-catalog.mjs";
 import { safeAvatarUrl } from "./profile.mjs";
@@ -81,6 +82,13 @@ const toolTones = {
   teleagent: "purple",
   qoder: "green",
   kiro: "purple",
+  penguin: "blue",
+  stepcode: "blue",
+  minimax: "blue",
+  raccoon: "purple",
+  muse: "blue",
+  commandcode: "neutral",
+  mimocode: "orange",
 };
 function toolMark(client) {
   const mark = element(
@@ -226,15 +234,17 @@ function renderDay() {
   );
   for (const r of d.tools) {
     const line = element("div", undefined, "day-line");
-    line.append(
-      element("span", CLIENTS[r.name]),
-      element("b", format(r.tokens)),
-    );
+    const label = element("span", CLIENTS[r.name]);
+    label.title = CLIENTS[r.name];
+    line.append(label, element("b", format(r.tokens)));
     panel.append(line);
   }
   const model = d.models[0];
-  if (model)
-    panel.append(element("p", `最常用模型：${model.name}`, "day-model"));
+  if (model) {
+    const modelEl = element("p", `最常用模型：${model.name}`, "day-model");
+    modelEl.title = `最常用模型：${model.name}`;
+    panel.append(modelEl);
+  }
 }
 function renderCharts(force = false) {
   if (!current) return;
@@ -546,7 +556,12 @@ async function loadBoard(force = false) {
   if (view === "leaderboard") renderBoard();
 }
 function changeView(next) {
-  if (!["overview", "tools", "sources", "leaderboard", "settings"].includes(next)) return;
+  if (
+    !["overview", "tools", "report", "sources", "leaderboard", "settings"].includes(
+      next,
+    )
+  )
+    return;
   view = next;
   for (const control of selectControls) control.close();
   if (next === "settings" && current?.linked)
@@ -554,15 +569,17 @@ function changeView(next) {
   $("page-title").textContent = {
     overview: "总览",
     tools: "工具与模型",
+    report: "用量报表",
     sources: "统计来源",
     leaderboard: "社区 Token 排行榜",
     settings: "设置",
   }[next];
-  for (const n of ["overview", "tools", "sources", "leaderboard", "settings"])
+  for (const n of ["overview", "tools", "report", "sources", "leaderboard", "settings"])
     $(n + "-view").hidden = n !== next;
   if (next === "settings") markUpdateRead?.();
-  $("data-controls").hidden = ["settings", "sources", "leaderboard"].includes(next);
+  $("data-controls").hidden = ["settings", "sources", "leaderboard", "report"].includes(next);
   if (next === "leaderboard") void loadBoard();
+  if (next === "report") renderReport(current);
   for (const b of document.querySelectorAll("nav [data-view]")) {
     if (b.dataset.view === next) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -673,6 +690,7 @@ function render(state) {
   $("sources-count").textContent =
     `已开启 ${Object.keys(CLIENTS).filter((id) => $("source-" + id).checked).length} / ${Object.keys(CLIENTS).length}`;
   renderCharts();
+  if (view === "report") renderReport(current);
 }
 async function act(name, value) {
   try {
@@ -735,6 +753,7 @@ for (const [id, name] of Object.entries(CLIENTS)) {
     cursor: "同一份账号用量 CSV 只在一台电脑导入，避免跨设备重复累计",
     goose: "推理分项按总量差额推算",
     droid: "会话累计量按采集器规则分配到日期",
+    penguin: "按缓存读取、缓存写入和输出统计；输入与推理不单独拆分",
   }[id];
   if (note) info.append(element("p", note, "hint"));
   row.append(toolMark(id), info, toggle);
@@ -752,6 +771,7 @@ for (const button of document.querySelectorAll("[data-stack]")) {
 selectControls = ["client", "range"].map((id) => enhanceSelect($(id)));
 for (const id of ["client", "range", "cache"])
   $(id).onchange = () => renderCharts(true);
+selectControls.push(initReportControls());
 for (const id of ["login", "settings-login", "reopen"])
   $(id).onclick = () => act(current?.credentialPending && id !== "reopen" ? "restore" : "login");
 $("restore-connection").onclick = () => act("restore");
@@ -779,4 +799,7 @@ const markUpdateRead = mountUpdater(window.clubUsage, document);
 window.clubUsage.subscribe(render);
 window.clubUsage.navigate(changeView);
 window.clubUsage.state().then(render);
-setInterval(renderCharts, 60_000);
+setInterval(() => {
+  renderCharts();
+  if (view === "report") renderReport(current);
+}, 60_000);

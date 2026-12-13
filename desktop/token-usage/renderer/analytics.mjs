@@ -7,6 +7,7 @@ export const FIELDS = [
   "cache_write",
   "reasoning",
 ];
+export const HOUR_RE = /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):00$/;
 export function todayISO(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",
@@ -66,6 +67,44 @@ export function normalizeLocalSnapshot(value, now = new Date()) {
   });
   if (rows.reduce((n, r) => n + tokenTotal(r), 0) > 1e12)
     throw new Error("用量超出当前统计范围。");
+  // 小时数据可选；条目校验与 Rust 侧 model.rs::HourRow 同口径（仅最近 48 小时）。
+  let hours;
+  if (value.hours !== undefined) {
+    if (!Array.isArray(value.hours) || value.hours.length > 48)
+      throw new Error("本机统计的小时数据无效。");
+    const yesterday = shiftDate(today, -1);
+    hours = value.hours.map((hour) => {
+      const day = hour?.hour?.slice(0, 10);
+      if (
+        !hour ||
+        typeof hour.hour !== "string" ||
+        !HOUR_RE.test(hour.hour) ||
+        day < yesterday ||
+        day > today ||
+        !Array.isArray(hour.clients) ||
+        hour.clients.length > 24 ||
+        !Array.isArray(hour.models) ||
+        hour.models.length > 24 ||
+        ![...hour.clients, ...hour.models].every(
+          (name) =>
+            typeof name === "string" &&
+            name.trim() &&
+            name.length <= 60,
+        )
+      )
+        throw new Error("本机统计的小时数据无效。");
+      const cleanHour = { hour: hour.hour, clients: hour.clients, models: hour.models };
+      for (const f of ["input", "output", "cache_read", "cache_write"]) {
+        if (!Number.isSafeInteger(hour[f]) || hour[f] < 0 || hour[f] > 1e12)
+          throw new Error("本机统计的小时数据无效。");
+        cleanHour[f] = hour[f];
+      }
+      return cleanHour;
+    });
+    const hourKeys = new Set();
+    if (hours.some((h) => hourKeys.has(h.hour) || !hourKeys.add(h.hour)))
+      throw new Error("本机统计的小时数据无效。");
+  }
   const captured = value.captured_at || now.toISOString();
   if (!Number.isFinite(Date.parse(captured)))
     throw new Error("本机统计时间不正确。");
@@ -74,6 +113,7 @@ export function normalizeLocalSnapshot(value, now = new Date()) {
     collector: value.collector || "tokscale@4.17.0",
     captured_at: captured,
     rows,
+    ...(hours && hours.length ? { hours } : {}),
   };
 }
 export function aggregate(rows, includeCache = true) {
@@ -111,7 +151,7 @@ export function dashboard(
   { client = "all", includeCache = true, range = 90, now = new Date() } = {},
 ) {
   const today = todayISO(now),
-    count = [7, 30, 90].includes(Number(range)) ? Number(range) : 90,
+    count = [1, 7, 30, 90].includes(Number(range)) ? Number(range) : 90,
     start = shiftDate(today, 1 - count);
   const rows = (snapshot?.rows || []).filter(
     (r) =>
@@ -174,6 +214,116 @@ export function heatCells(days) {
   const result = [...Array(leading).fill(null), ...days];
   while (result.length % 7) result.push(null);
   return result;
+}
+
+// 连续活跃天数：今天没有记录不断签，从昨天起往前数（与 Agent2API 报表同语义）。
+export function streak(days) {
+  let count = 0;
+  for (let i = days.length - 1; i >= 0; i--) {
+    const day = days[i];
+    if (i === days.length - 1 && !(day.known && day.total > 0)) continue;
+    if (!day.known || day.total <= 0) break;
+    count++;
+  }
+  return count;
+}
+
+// 每个模型的分项用量、活跃天数与最近使用日期；tokens 跟随 includeCache 口径，分项始终是原始记录。
+export function modelBreakdown(rows, includeCache = true) {
+  const map = new Map();
+  for (const r of rows) {
+    let item = map.get(r.model);
+    if (!item)
+      map.set(
+        r.model,
+        (item = {
+          name: r.model,
+          last: "",
+          days: new Set(),
+          tokens: 0,
+          fields: Object.fromEntries(FIELDS.map((f) => [f, 0])),
+        }),
+      );
+    if (r.date > item.last) item.last = r.date;
+    item.days.add(r.date);
+    item.tokens += tokenTotal(r, includeCache);
+    for (const f of FIELDS) item.fields[f] += r[f];
+  }
+  return [...map.values()]
+    .map((item) => ({
+      name: item.name,
+      tokens: item.tokens,
+      last: item.last,
+      activeDays: item.days.size,
+      fields: item.fields,
+    }))
+    .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+}
+
+// 用量报表页数据装配：档位 today/7/30/90（非法按 30 兜底），聚合复用 dashboard。
+export function reportSummary(
+  snapshot,
+  { client = "all", range = 30, includeCache = true, now = new Date() } = {},
+) {  const count =
+    range === "today"
+      ? 1
+      : [7, 30, 90].includes(Number(range))
+        ? Number(range)
+        : 30;
+  const base = dashboard(snapshot, { client, range: count, includeCache, now });
+  const activeDays = base.days.filter((d) => d.known && d.total > 0).length;
+  return {
+    ...base,
+    activeDays,
+    streak: streak(base.days),
+    dailyAvg: Math.round(base.total / count),
+    breakdown: modelBreakdown(
+      (snapshot?.rows || []).filter(
+        (r) =>
+          r.date >= base.start &&
+          r.date <= base.today &&
+          (client === "all" || r.client === client),
+      ),
+      includeCache,
+    ),
+  };
+}
+
+// 近 24 小时趋势：把小时条目补零成最近 24 个北京时间整点序列。
+// tokens 口径 = 输入+输出+缓存读+缓存写（hourly 采集不含推理分项，图上注明）。
+// cacheShare 与总览「缓存占比」同口径；北京时间无夏令时，固定 +08:00 即可。
+export function hourlyReport(hours, now = new Date()) {
+  const map = new Map();
+  for (const item of Array.isArray(hours) ? hours : []) {
+    if (item && HOUR_RE.test(item.hour)) map.set(item.hour, item);
+  }
+  const anchor =
+    Math.floor((now.getTime() + 8 * 3600 * 1000) / 3_600_000) * 3_600_000;
+  const key = (pseudoUtc) =>
+    new Date(pseudoUtc).toISOString().slice(0, 13).replace("T", " ") + ":00";
+  const slots = [];
+  for (let i = 23; i >= 0; i--) {
+    const hour = key(anchor - i * 3_600_000);
+    const item = map.get(hour);
+    const tokens = item
+      ? item.input + item.output + item.cache_read + item.cache_write
+      : 0;
+    slots.push({
+      hour,
+      label: hour.slice(11, 13) + ":00",
+      tokens,
+      cacheShare:
+        item && tokens
+          ? (item.cache_read + item.cache_write) / tokens
+          : null,
+      clients: item ? item.clients : [],
+      models: item ? item.models : [],
+    });
+  }
+  return {
+    slots,
+    hasData: slots.some((s) => s.tokens > 0),
+  };
 }
 
 export function syncStatus(state) {

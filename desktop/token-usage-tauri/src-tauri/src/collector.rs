@@ -115,6 +115,12 @@ pub fn detect(home: &Path) -> Value {
             ],
         ),
         ("dsh", vec![custom("DSH_HOME", home.join(".dsh"))]),
+        ("muse", vec![home.join(".local/share/muse/sessions")]),
+        ("commandcode", vec![home.join(".commandcode/projects")]),
+        (
+            "mimocode",
+            vec![custom("XDG_DATA_HOME", home.join(".local/share")).join("mimocode")],
+        ),
         (
             "openclaw",
             [".openclaw", ".clawdbot", ".moltbot", ".moldbot"]
@@ -214,6 +220,7 @@ async fn run_tokscale_batch(
         .iter()
         .map(|client| match client.as_str() {
             "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
+            "mimocode" => "micode,micode-desktop,mcode",
             id => id,
         })
         .collect::<Vec<_>>()
@@ -464,7 +471,8 @@ pub(crate) async fn collect_with_options(
         let source = user_home().ok_or("无法定位本地调用记录。")?;
         crate::local_adapters::collect(&source, &local)?
     };
-
+    let mut collected_hours = Vec::new();
+    let mut hourly_batches = Vec::new();
     let batch_result = async {
         for batch in batches {
             let _ = std::fs::remove_file(&output);
@@ -477,7 +485,10 @@ pub(crate) async fn collect_with_options(
                     .iter()
                     .all(|c| matches!(c.as_str(), "codex" | "openclaw"));
             match run_tokscale_batch(executable, &output, &batch, deadline).await {
-                Ok(batch_rows) => rows.extend(batch_rows),
+                Ok(batch_rows) => {
+                    rows.extend(batch_rows);
+                    hourly_batches.push(batch);
+                }
                 // Only fall back to individual runs when a non-paired multi-source
                 // cold scan times out, bounded by the overall collect deadline.
                 Err(BatchError::Timeout) if batch.clients.len() > 1 && !paired => {
@@ -493,9 +504,20 @@ pub(crate) async fn collect_with_options(
                                 .await
                                 .map_err(BatchError::into_message)?,
                         );
+                        hourly_batches.push(single);
                     }
                 }
                 Err(err) => return Err(err.into_message()),
+            }
+        }
+        // 小时数据与日粒度同源同口径（同一批次、同一 --home / CODEX_HOME）；
+        // 在所有日维度批次完成后仅用剩余预算采集，避免挤占日维度采集时间，失败静默降级。
+        for batch in hourly_batches {
+            if tokio::time::Instant::now() + Duration::from_secs(5) >= deadline {
+                break;
+            }
+            if let Ok(hours) = run_hourly(executable, &batch, dir.path(), deadline).await {
+                collected_hours.push(hours);
             }
         }
         Ok::<(), String>(())
@@ -507,6 +529,25 @@ pub(crate) async fn collect_with_options(
     }
     batch_result?;
 
+    if clients.iter().any(|c| c == "antigravity") {
+        if let Some(source_home) = user_home() {
+            let cli_home = if home.is_none() {
+                std::env::var_os("GEMINI_CLI_HOME").map(PathBuf::from)
+            } else {
+                None
+            };
+            let (ag_rows, ag_hours) = tokio::task::spawn_blocking(move || {
+                crate::antigravity::collect_fallback(&source_home, cli_home.as_deref())
+            })
+            .await
+            .map_err(|_| String::from("无法读取 Antigravity 会话记录。"))?;
+            crate::antigravity::merge_rows(&mut rows, ag_rows);
+            if !ag_hours.is_empty() {
+                collected_hours.push(ag_hours);
+            }
+        }
+    }
+
     rows.sort_by(|a, b| (&a.date, &a.client, &a.model).cmp(&(&b.date, &b.client, &b.model)));
     let snapshot = Snapshot {
         version: 1,
@@ -517,10 +558,90 @@ pub(crate) async fn collect_with_options(
         }
         .into(),
         captured_at: model::now(),
+        hours: model::merge_hours(collected_hours),
         rows,
     };
     snapshot.validate()?;
     Ok(snapshot)
+}
+
+/// 小时粒度采集：tokscale `hourly --json`，仅最近 48 小时窗口。
+/// 与 graph 同一批次、同一 --home / CODEX_HOME、同一时区，保证口径一致；
+/// 使用 --offline 避免无网/无代理环境拉取在线定价表卡死，失败时静默降级不阻断采集。
+async fn run_hourly(
+    executable: &Path,
+    batch: &Batch,
+    dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<model::HourRow>, String> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err("小时数据采集超时。".into());
+    }
+    let wait = rem.min(Duration::from_secs(GROUP_TIMEOUT_SECS));
+    let native_clients = batch
+        .clients
+        .iter()
+        .map(|client| match client.as_str() {
+            "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
+            "mimocode" => "micode,micode-desktop,mcode",
+            id => id,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = dir.join("hours.json");
+    let since = (model::today() - chrono::Duration::days(1)).to_string();
+    let until = model::today().to_string();
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args([
+            "hourly",
+            "--client",
+            &native_clients,
+            "--since",
+            &since,
+            "--until",
+            &until,
+            "--hide-zero",
+            "--no-spinner",
+            "--offline",
+            "--json",
+        ])
+        .env("TZ", "Asia/Shanghai")
+        .env(
+            "TOKSCALE_CODEX_MAX_DECODED_BYTES",
+            CODEX_MAX_DECODED_BYTES.to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    if let Some(codex_home) = &batch.codex_home {
+        command.env("CODEX_HOME", codex_home);
+    }
+    if let Some(home) = &batch.home {
+        command.arg("--home").arg(home);
+    }
+    // hourly 的 JSON 只写 stdout，重定向到临时文件避免大输出占用内存管道。
+    let file = std::fs::File::create(&output).map_err(|_| "无法写入小时数据。")?;
+    command.stdout(file);
+    let status = tokio::time::timeout(wait, command.status())
+        .await
+        .map_err(|_| "小时数据采集超时。")?
+        .map_err(|_| "无法运行内置采集器。")?;
+    if !status.success() {
+        return Err("小时数据采集未完成。".into());
+    }
+    let data = std::fs::read(&output).map_err(|_| "无法读取小时数据。")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&data).map_err(|_| "小时数据格式无效。".to_string())?;
+    let hours = model::hours_from_json(&value);
+    if hours.is_empty() {
+        return Err("小时数据为空。".into());
+    }
+    Ok(hours)
 }
 
 pub fn guard_snapshot(
@@ -557,6 +678,7 @@ mod tests {
             version: 1,
             collector: "tokscale@4.23.1".into(),
             captured_at: model::now(),
+            hours: Vec::new(),
             rows: clients
                 .iter()
                 .map(|c| Row {
@@ -1053,6 +1175,38 @@ mod native_tests {
         );
         assert_eq!(detect(home.path())["antigravity"], "found");
         assert!(!model::defaults()["antigravity"]);
+        write(
+            home.path(),
+            ".local/share/muse/sessions/2026/08/06/00000000-0000-4000-8000-000000000099/session.jsonl",
+            &[json!({
+                "recorded_at": epoch * 1000,
+                "payload_type": "runtime.session",
+                "payload": {
+                    "kind": "run",
+                    "event": {
+                        "kind": "model_completed",
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 35,
+                            "cached_tokens": 20,
+                            "cache_write_tokens": 5,
+                            "cache_read_tokens": 20,
+                            "reasoning_tokens": 5
+                        },
+                        "duration_ms": 1200,
+                        "model": "muse-spark-1.2"
+                    }
+                }
+            })],
+        );
+        assert_eq!(detect(home.path())["muse"], "found");
+        assert!(!model::defaults()["muse"]);
+        std::fs::create_dir_all(home.path().join(".commandcode/projects")).unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/mimocode")).unwrap();
+        assert_eq!(detect(home.path())["commandcode"], "found");
+        assert_eq!(detect(home.path())["mimocode"], "found");
+        assert!(!model::defaults()["commandcode"]);
+        assert!(!model::defaults()["mimocode"]);
         let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources/collector")
             .join(EXECUTABLE);
@@ -1065,6 +1219,7 @@ mod native_tests {
                 "openclaw",
                 "dsh",
                 "antigravity",
+                "muse",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -1072,12 +1227,14 @@ mod native_tests {
             let snapshot = collect(&executable, &clients, Some(home.path()))
                 .await
                 .unwrap();
-            assert_eq!(snapshot.rows.len(), 7);
+            assert_eq!(snapshot.rows.len(), 8);
             for row in &snapshot.rows {
                 assert_eq!(
                     row.total(),
                     if ["codex", "qwen", "antigravity"].contains(&row.client.as_str()) {
                         130
+                    } else if row.client == "muse" {
+                        140
                     } else {
                         135
                     },
