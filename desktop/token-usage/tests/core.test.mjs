@@ -632,3 +632,15 @@ test("upload failure preserves pendingUpload, surfaces structured error details,
   assert.equal(c.state().pendingUpload, false);
   assert.equal(c.state().uploadError, null);
 });
+
+test("theme defaults to system, persists valid values, and rejects invalid input", async () => {
+  const { c, saved } = fixture({ settings: { theme: "invalid-legacy" } });
+  assert.equal(c.state().theme, "system");
+  await c.setTheme("dark");
+  assert.equal(c.state().theme, "dark");
+  assert.equal(saved.at(-1).theme, "dark");
+  await c.setTheme("light");
+  assert.equal(c.state().theme, "light");
+  await assert.rejects(() => c.setTheme("neon"), /无效的外观主题/);
+  assert.equal(c.state().theme, "light");
+});

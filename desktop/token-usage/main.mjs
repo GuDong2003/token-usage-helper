@@ -8,6 +8,7 @@ import {
   Tray,
   Menu,
   nativeImage,
+  nativeTheme,
   powerMonitor,
   screen,
 } from "electron";
@@ -16,6 +17,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostname } from "node:os";
 import { UsageController, siteOrigin, request } from "./core.mjs";
+import { normalizeTheme } from "./renderer/theme.mjs";
 import { collect, detectSources } from "./vendor/collector.mjs";
 import { APP_NAME, LEGACY_STORAGE_NAME } from "./branding.mjs";
 const root = dirname(fileURLToPath(import.meta.url));
@@ -145,6 +147,27 @@ else {
         version: app.getVersion(),
         packaged: app.isPackaged,
       });
+      function windowColors(mode) {
+        const theme = normalizeTheme(mode);
+        nativeTheme.themeSource = theme;
+        const dark = nativeTheme.shouldUseDarkColors;
+        return {
+          mainBg: dark ? "#0d1210" : "#f5f7f6",
+          trayBg: dark ? "#141c19" : "#f7f9f6",
+        };
+      }
+      function applyNativeTheme(mode) {
+        const colors = windowColors(mode);
+        if (window && !window.isDestroyed())
+          window.setBackgroundColor(colors.mainBg);
+        if (trayWindow && !trayWindow.isDestroyed())
+          trayWindow.setBackgroundColor(colors.trayBg);
+        return colors;
+      }
+      nativeTheme.on("updated", () => {
+        if (normalizeTheme(controller.settings.theme) === "system")
+          applyNativeTheme("system");
+      });
       ipcMain.handle("usage:state", (event) => {
         verify(event);
         return state();
@@ -180,6 +203,12 @@ else {
           if (action === "leaderboard") {
             try { return await controller.leaderboard(value); }
             catch { return { ok: false }; }
+          }
+          if (action === "theme") {
+            await controller.setTheme(value);
+            applyNativeTheme(controller.settings.theme);
+            broadcast();
+            return { ok: true };
           }
           if (action === "profile") await controller.refreshProfile(true);
           else if (action === "login") await controller.start(hostname());
@@ -274,6 +303,7 @@ else {
           { label: "退出用量助手", click: () => app.quit() },
         ]);
       }
+      const { mainBg, trayBg } = applyNativeTheme(controller.settings.theme);
       window = new BrowserWindow({
         width: 1080,
         height: 860,
@@ -281,7 +311,7 @@ else {
         minHeight: 650,
         show: false,
         title: APP_NAME,
-        backgroundColor: "#f5f7f6",
+        backgroundColor: mainBg,
         icon: join(root, "vendor/icon.png"),
         webPreferences: {
           preload: join(root, "preload.cjs"),
@@ -319,7 +349,7 @@ else {
         resizable: false,
         skipTaskbar: true,
         alwaysOnTop: true,
-        backgroundColor: "#f7f9f6",
+        backgroundColor: trayBg,
         title: "Token 用量速览",
         webPreferences: {
           preload: join(root, "preload.cjs"),

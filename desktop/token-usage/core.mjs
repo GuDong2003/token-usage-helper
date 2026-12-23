@@ -1,5 +1,6 @@
 import { DEFAULT_CLIENTS } from "./renderer/source-catalog.mjs";
 import { safeAvatarUrl } from "./renderer/profile.mjs";
+import { THEMES, normalizeTheme } from "./renderer/theme.mjs";
 import {
   CLIENTS,
   todayISO,
@@ -172,6 +173,7 @@ export class UsageController {
   }) {
     this.settings = { site: DEFAULT_SITE, enabled: true, ...settings };
     this.settings.site = siteOrigin(this.settings.site);
+    this.settings.theme = normalizeTheme(this.settings.theme);
     this.settings.sources = Object.fromEntries(
       Object.keys(CLIENTS).map((id) => [
         id,
@@ -232,6 +234,7 @@ export class UsageController {
   state() {
     return {
       site: this.settings.site,
+      theme: normalizeTheme(this.settings.theme),
       linked: Boolean(this.settings.token),
       nickname: this.settings.nickname || "",
       avatarUrl: safeAvatarUrl(this.settings.avatarUrl),
@@ -708,6 +711,11 @@ export class UsageController {
     this.settings.pendingUpload = Boolean(this.settings.snapshot);
     this.uploadError = null;
     this.message = "已退出账号，并停止这台电脑上传。";
+    await this.persist();
+  }
+  async setTheme(value) {
+    if (!THEMES.includes(value)) throw new Error("无效的外观主题设置。");
+    this.settings.theme = value;
     await this.persist();
   }
   async setSite(value) {

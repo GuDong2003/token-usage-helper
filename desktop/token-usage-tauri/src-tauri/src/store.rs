@@ -288,6 +288,7 @@ impl Store {
             settings.site = site;
         }
         settings.site = model::validate_site(&settings.site)?;
+        settings.theme = model::normalize_theme(&settings.theme);
         settings.sources = CLIENTS
             .iter()
             .map(|id| {
@@ -459,7 +460,7 @@ impl Store {
     pub fn state(&self, app: &AppHandle) -> Value {
         let d = self.inner.lock().unwrap();
         let s = &d.settings;
-        json!({"site":s.site,"linked":d.token.is_some(),"credentialPending":d.credential_pending,"nickname":s.nickname,"avatarUrl":model::safe_avatar_url(&s.avatar_url),"enabled":s.enabled,"busy":d.busy,"message":d.message,"uploadError":d.upload_error,"lastSyncedAt":s.last_synced_at,"summary":null,"snapshot":s.snapshot,"lastCollectedAt":s.last_collected_at,"pendingUpload":s.pending_upload,"sources":s.sources,"sourceStatus":s.source_status,"sourcesChanged":s.sources_changed,"detectedSources":d.detected,"stage":d.stage,"connection":d.pending.as_ref().map(|p|json!({"code":p.code,"expiresAt":p.expires_at})),"version":env!("CARGO_PKG_VERSION"),"packaged":true,"launchAtLogin":app.autolaunch().is_enabled().unwrap_or(false)})
+        json!({"site":s.site,"theme":model::normalize_theme(&s.theme),"linked":d.token.is_some(),"credentialPending":d.credential_pending,"nickname":s.nickname,"avatarUrl":model::safe_avatar_url(&s.avatar_url),"enabled":s.enabled,"busy":d.busy,"message":d.message,"uploadError":d.upload_error,"lastSyncedAt":s.last_synced_at,"summary":null,"snapshot":s.snapshot,"lastCollectedAt":s.last_collected_at,"pendingUpload":s.pending_upload,"sources":s.sources,"sourceStatus":s.source_status,"sourcesChanged":s.sources_changed,"detectedSources":d.detected,"stage":d.stage,"connection":d.pending.as_ref().map(|p|json!({"code":p.code,"expiresAt":p.expires_at})),"version":env!("CARGO_PKG_VERSION"),"packaged":true,"launchAtLogin":app.autolaunch().is_enabled().unwrap_or(false)})
     }
     pub fn emit(&self, app: &AppHandle) {
         let _ = app.emit("usage-changed", self.state(app));
@@ -1011,6 +1012,19 @@ impl Store {
         self.save()?;
         self.message("来源设置已保存，下次成功读取和同步后生效。");
         Ok(())
+    }
+    pub fn theme(&self, value: Value) -> Result<String, String> {
+        let theme = model::validate_theme(value.as_str().ok_or("无效的外观主题设置。")?)?;
+        {
+            let mut d = self.inner.lock().unwrap();
+            d.settings.theme = theme.clone();
+        }
+        self.save()?;
+        Ok(theme)
+    }
+    pub fn current_theme(&self) -> String {
+        let d = self.inner.lock().unwrap();
+        model::normalize_theme(&d.settings.theme)
     }
     pub fn site(&self, value: Value) -> Result<(), String> {
         let site = model::validate_site(value.as_str().ok_or("无效社区地址。")?)?;
