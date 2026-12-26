@@ -1,5 +1,5 @@
 use chrono::{Duration, FixedOffset, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +13,14 @@ pub fn normalize_theme(value: &str) -> String {
         _ => DEFAULT_THEME.to_string(),
     }
 }
+fn deserialize_theme<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(normalize_theme(value.as_str().unwrap_or(DEFAULT_THEME)))
+}
+
 pub fn validate_theme(value: &str) -> Result<String, String> {
     match value {
         "system" | "light" | "dark" => Ok(value.to_string()),
@@ -688,6 +696,7 @@ pub fn safe_avatar_url(value: &str) -> String {
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub site: String,
+    #[serde(deserialize_with = "deserialize_theme")]
     pub theme: String,
     pub nickname: String,
     pub avatar_url: String,
@@ -1132,6 +1141,26 @@ mod tests {
     fn theme_defaults_to_system_and_validates_values() {
         let old: Settings = serde_json::from_value(json!({"nickname": "legacy"})).unwrap();
         assert_eq!(old.theme, "system");
+        for theme in [
+            json!(null),
+            json!(false),
+            json!(1),
+            json!({}),
+            json!([]),
+            json!("neon"),
+        ] {
+            let settings: Settings = serde_json::from_value(json!({
+                "theme": theme, "nickname": "legacy", "enabled": false
+            }))
+            .unwrap();
+            assert_eq!(settings.theme, "system");
+            assert_eq!(settings.nickname, "legacy");
+            assert!(!settings.enabled);
+        }
+        for theme in ["system", "light", "dark"] {
+            let settings: Settings = serde_json::from_value(json!({"theme": theme})).unwrap();
+            assert_eq!(settings.theme, theme);
+        }
         assert_eq!(normalize_theme("dark"), "dark");
         assert_eq!(normalize_theme("light"), "light");
         assert_eq!(normalize_theme("system"), "system");

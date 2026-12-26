@@ -17,7 +17,6 @@ import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostname } from "node:os";
 import { UsageController, siteOrigin, request } from "./core.mjs";
-import { normalizeTheme } from "./renderer/theme.mjs";
 import { collect, detectSources } from "./vendor/collector.mjs";
 import { APP_NAME, LEGACY_STORAGE_NAME } from "./branding.mjs";
 const root = dirname(fileURLToPath(import.meta.url));
@@ -87,31 +86,25 @@ else {
       // Environment override is only a development/test entry point, never a renderer capability.
       if (process.env.CLUB_USAGE_SITE && !settings.token)
         settings.site = siteOrigin(process.env.CLUB_USAGE_SITE);
-      let saveQueue = Promise.resolve();
-      function save(next) {
-        const job = async () => {
-          const stored = { ...next };
-          delete stored.token;
-          if (next.token) {
-            if (
-              !safeStorage.isEncryptionAvailable() ||
-              (process.platform === "linux" &&
-                safeStorage.getSelectedStorageBackend() === "basic_text")
-            )
-              throw new Error("系统安全存储暂不可用，请解锁系统钥匙串后重试。");
-            stored.credential = safeStorage
-              .encryptString(next.token)
-              .toString("base64");
-          }
-          await mkdir(directory, { recursive: true, mode: 0o700 });
-          await writeFile(file + ".tmp", JSON.stringify(stored), {
-            mode: 0o600,
-          });
-          await rename(file + ".tmp", file);
-        };
-        const pending = saveQueue.then(job, job);
-        saveQueue = pending.catch(() => {});
-        return pending;
+      async function save(next) {
+        const stored = { ...next };
+        delete stored.token;
+        if (next.token) {
+          if (
+            !safeStorage.isEncryptionAvailable() ||
+            (process.platform === "linux" &&
+              safeStorage.getSelectedStorageBackend() === "basic_text")
+          )
+            throw new Error("系统安全存储暂不可用，请解锁系统钥匙串后重试。");
+          stored.credential = safeStorage
+            .encryptString(next.token)
+            .toString("base64");
+        }
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await writeFile(file + ".tmp", JSON.stringify(stored), {
+          mode: 0o600,
+        });
+        await rename(file + ".tmp", file);
       }
       controller = new UsageController({
         settings,
@@ -138,7 +131,11 @@ else {
             throw new Error("不允许打开此地址。");
           await shell.openExternal(url.href);
         },
-        changed: () => broadcast(),
+        changed: () => {
+          if (controller.theme !== nativeTheme.themeSource)
+            applyNativeTheme(controller.theme);
+          broadcast();
+        },
       });
       controller.message = loadError;
       const state = () => ({
@@ -148,8 +145,7 @@ else {
         packaged: app.isPackaged,
       });
       function windowColors(mode) {
-        const theme = normalizeTheme(mode);
-        nativeTheme.themeSource = theme;
+        if (nativeTheme.themeSource !== mode) nativeTheme.themeSource = mode;
         const dark = nativeTheme.shouldUseDarkColors;
         return {
           mainBg: dark ? "#0d1210" : "#f5f7f6",
@@ -165,7 +161,7 @@ else {
         return colors;
       }
       nativeTheme.on("updated", () => {
-        if (normalizeTheme(controller.settings.theme) === "system")
+        if (controller.theme === "system")
           applyNativeTheme("system");
       });
       ipcMain.handle("usage:state", (event) => {
@@ -206,8 +202,6 @@ else {
           }
           if (action === "theme") {
             await controller.setTheme(value);
-            applyNativeTheme(controller.settings.theme);
-            broadcast();
             return { ok: true };
           }
           if (action === "profile") await controller.refreshProfile(true);
@@ -303,7 +297,7 @@ else {
           { label: "退出用量助手", click: () => app.quit() },
         ]);
       }
-      const { mainBg, trayBg } = applyNativeTheme(controller.settings.theme);
+      const { mainBg, trayBg } = applyNativeTheme(controller.theme);
       window = new BrowserWindow({
         width: 1080,
         height: 860,

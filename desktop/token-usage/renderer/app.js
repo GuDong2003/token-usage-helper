@@ -982,22 +982,12 @@ $("disconnect").onclick = () => {
     void act("disconnect");
 };
 $("quit").onclick = () => act("quit");
-for (const button of document.querySelectorAll("[data-theme-option]"))
+const themeOptions = document.querySelectorAll("[data-theme-option]");
+for (const button of themeOptions)
   button.onclick = async () => {
-    const mode = normalizeTheme(button.dataset.themeOption);
-    renderThemeControls(mode);
-    try {
-      const result = await window.clubUsage.action("theme", mode);
-      if (!result?.ok) {
-        renderThemeControls(current?.theme);
-        $("message").hidden = false;
-        $("message").textContent = result?.message || "操作未完成，请稍后重试。";
-      }
-    } catch {
-      renderThemeControls(current?.theme);
-      $("message").hidden = false;
-      $("message").textContent = "操作未完成，请稍后重试。";
-    }
+    for (const option of themeOptions) option.disabled = true;
+    await act("theme", button.dataset.themeOption);
+    for (const option of themeOptions) option.disabled = false;
   };
 initTheme((resolved, mode) => {
   syncThemeUI(mode, resolved);

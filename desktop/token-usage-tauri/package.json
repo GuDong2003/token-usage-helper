@@ -1,12 +1,13 @@
 {
   "name": "aiclub-usage-tauri",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "scripts": {
     "prepare:app": "node scripts/prepare.mjs",
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs --test",
+    "verify:mac-tray": "node scripts/verify-mac-tray.mjs",
     "verify:windows": "node scripts/smoke.mjs --verify-windows",
     "verify:updater": "node scripts/verify-updater-ui.mjs"
   },

@@ -26,6 +26,12 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 
+const TRAY_PATH: &str = if cfg!(target_os = "macos") {
+    "/renderer/tray-mac.html"
+} else {
+    "/renderer/tray.html"
+};
+
 fn native_theme(mode: &str) -> Option<Theme> {
     match mode {
         "light" => Some(Theme::Light),
@@ -34,6 +40,10 @@ fn native_theme(mode: &str) -> Option<Theme> {
     }
 }
 fn window_background(mode: &str, tray: bool) -> Option<Color> {
+    // The Mac tray's renderer paints the rounded panel over a transparent window.
+    if tray && cfg!(target_os = "macos") {
+        return None;
+    }
     match mode {
         "dark" if tray => Some(Color(20, 28, 25, 255)),
         "dark" => Some(Color(13, 18, 16, 255)),
@@ -44,33 +54,36 @@ fn window_background(mode: &str, tray: bool) -> Option<Color> {
 }
 fn apply_window_background(app: &tauri::AppHandle, effective_mode: &str) {
     for (label, is_tray) in [("main", false), ("tray", true)] {
-        if let Some(w) = app.get_webview_window(label) {
-            let _ = w.set_background_color(window_background(effective_mode, is_tray));
+        if let (Some(window), Some(color)) = (
+            app.get_webview_window(label),
+            window_background(effective_mode, is_tray),
+        ) {
+            let _ = window.set_background_color(Some(color));
         }
     }
 }
 fn apply_window_theme(app: &tauri::AppHandle, mode: &str) {
-    let target = native_theme(mode);
-    for (label, is_tray) in [("main", false), ("tray", true)] {
-        if let Some(w) = app.get_webview_window(label) {
-            let _ = w.set_theme(target);
-            let bg = window_background(mode, is_tray).or_else(|| {
-                let effective = match w.theme() {
-                    Ok(Theme::Dark) => "dark",
-                    _ => "light",
-                };
-                window_background(effective, is_tray)
-            });
-            let _ = w.set_background_color(bg);
+    for label in ["main", "tray"] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.set_theme(native_theme(mode));
         }
     }
+    let effective_mode = if mode == "system" {
+        match app.get_webview_window("main").and_then(|w| w.theme().ok()) {
+            Some(Theme::Dark) => "dark",
+            _ => "light",
+        }
+    } else {
+        mode
+    };
+    apply_window_background(app, effective_mode);
 }
 
 fn verify(window: &tauri::WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|_| "Invalid renderer")?;
     let path = match window.label() {
         "main" => "/renderer/index.html",
-        "tray" => "/renderer/tray.html",
+        "tray" => TRAY_PATH,
         _ => return Err("Invalid renderer".into()),
     };
     if !local_url(&url, path) {
@@ -90,6 +103,76 @@ fn show(app: &tauri::AppHandle) {
         let _ = w.set_focus();
     }
 }
+fn handle_tray_event(icon: &tauri::tray::TrayIcon, event: tauri::tray::TrayIconEvent) {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+    let TrayIconEvent::Click {
+        button,
+        button_state: MouseButtonState::Up,
+        rect,
+        ..
+    } = event
+    else {
+        return;
+    };
+    if button != MouseButton::Left && !(cfg!(target_os = "macos") && button == MouseButton::Right) {
+        return;
+    }
+    let Some(w) = icon.app_handle().get_webview_window("tray") else {
+        return;
+    };
+    if w.is_visible().unwrap_or(false) {
+        let _ = w.hide();
+        return;
+    }
+
+    // The hidden window may still be on a different display from the menu bar.
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let pos = rect.position.to_physical::<f64>(scale);
+    let size = rect.size.to_physical::<f64>(scale);
+    let center = pos.x + size.width / 2.0;
+    #[cfg(target_os = "macos")]
+    let monitor = w
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|m| {
+            let origin = m.position();
+            let size = m.size();
+            (origin.x..origin.x + size.width as i32).contains(&(center as i32))
+                && (origin.y..origin.y + size.height as i32).contains(&(pos.y as i32))
+        })
+        .or_else(|| w.current_monitor().ok().flatten());
+    #[cfg(not(target_os = "macos"))]
+    let monitor = w.current_monitor().ok().flatten();
+    let target_scale = monitor.as_ref().map_or(scale, |m| m.scale_factor());
+    let mut x = center - 190.0 * target_scale;
+    let mut y = pos.y + size.height + 6.0 * target_scale;
+    if let Some(m) = monitor {
+        #[cfg(target_os = "macos")]
+        let (origin, screen) = (&m.work_area().position, &m.work_area().size);
+        #[cfg(not(target_os = "macos"))]
+        let (origin, screen) = (m.position(), m.size());
+        let left = origin.x as f64;
+        let top = origin.y as f64;
+        let height = w.outer_size().map_or(520.0, |s| s.height as f64 / scale);
+        x = x
+            .min(left + screen.width as f64 - 380.0 * target_scale)
+            .max(left);
+        y = y
+            .min(top + screen.height as f64 - height * target_scale)
+            .max(top);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = w.set_position(tauri::LogicalPosition::new(
+        x / target_scale,
+        y / target_scale,
+    ));
+    #[cfg(not(target_os = "macos"))]
+    let _ = w.set_position(PhysicalPosition::new(x as i32, y as i32));
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
 // Linux tray icons do not emit click events, so the quick panel opens from the tray menu
 // and is centered because the platform does not report the icon rectangle.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -133,6 +216,10 @@ async fn usage_action(
     value: Value,
 ) -> Result<Value, String> {
     verify(&window)?;
+    if action == "tray-hide" && window.label() == "tray" {
+        window.hide().map_err(|_| "无法收起速览。")?;
+        return Ok(json!({"ok":true}));
+    }
     if action == "tray-height" {
         if window.label() != "tray" {
             return Err("Invalid renderer".into());
@@ -163,14 +250,18 @@ async fn usage_action(
         return store.leaderboard(value).await;
     }
     if action == "theme" {
-        return match store.theme(value) {
-            Ok(theme) => {
-                apply_window_theme(&app, &theme);
-                store.emit(&app);
-                Ok(json!({"ok":true}))
-            }
-            Err(message) => Ok(json!({"ok":false,"message":message})),
-        };
+        if let Err(message) = store.set_theme(value) {
+            return Ok(json!({"ok":false,"message":message}));
+        }
+        let state = Arc::clone(store.inner());
+        let handle = app.clone();
+        // Read the committed theme on the UI thread so queued updates can't reapply an older mode.
+        app.run_on_main_thread(move || {
+            apply_window_theme(&handle, &state.current_theme());
+            state.emit(&handle);
+        })
+        .map_err(|_| "无法刷新窗口外观。")?;
+        return Ok(json!({"ok":true}));
     }
     if action == "quit" {
         if app.state::<Arc<updater::Updates>>().installing() {
@@ -295,7 +386,7 @@ fn main() {
             let mut tray_builder = WebviewWindowBuilder::new(
                 app,
                 "tray",
-                WebviewUrl::App("renderer/tray.html".into()),
+                WebviewUrl::App(TRAY_PATH.trim_start_matches('/').into()),
             )
             .title("Token 用量速览")
             .inner_size(380.0, 520.0)
@@ -305,8 +396,15 @@ fn main() {
             .skip_taskbar(true)
             .always_on_top(true)
             .theme(native_theme(&initial_theme))
-            .on_navigation(|u| local_url(u, "/renderer/tray.html"))
+            .on_navigation(|u| local_url(u, TRAY_PATH))
             .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder
+                    .transparent(true)
+                    .accept_first_mouse(true)
+                    .visible_on_all_workspaces(true);
+            }
             if let Some(bg) = window_background(&initial_theme, true) {
                 tray_builder = tray_builder.background_color(bg);
             }
@@ -348,74 +446,40 @@ fn main() {
                 }
             });
             app.manage(state.clone());
-            let open = tauri::menu::MenuItem::with_id(app, "open", "打开面板", true, None::<&str>)?;
-            #[cfg(target_os = "linux")]
-            let quick =
-                tauri::menu::MenuItem::with_id(app, "quick", "打开速览", true, None::<&str>)?;
-            let quit = tauri::menu::MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            #[cfg(target_os = "linux")]
-            let menu = tauri::menu::Menu::with_items(app, &[&open, &quick, &quit])?;
-            #[cfg(not(target_os = "linux"))]
-            let menu = tauri::menu::Menu::with_items(app, &[&open, &quit])?;
             let tray = tauri::tray::TrayIconBuilder::with_id("usage")
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../resources/tray@2x.png"
                 ))?)
                 .icon_as_template(false)
-                .tooltip("AI Club Token 用量助手")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show(app),
-                    #[cfg(target_os = "linux")]
-                    "quick" => show_tray(app),
-                    "quit" => {
-                        if !app.state::<Arc<updater::Updates>>().installing() {
-                            app.exit(0);
-                        }
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|icon, event| {
-                    if let tauri::tray::TrayIconEvent::Click {
-                        button: tauri::tray::MouseButton::Left,
-                        button_state: tauri::tray::MouseButtonState::Up,
-                        rect,
-                        ..
-                    } = event
-                    {
-                        if let Some(w) = icon.app_handle().get_webview_window("tray") {
-                            if w.is_visible().unwrap_or(false) {
-                                let _ = w.hide();
-                                return;
+                .tooltip("AI Club Token 用量助手");
+            // A native NSMenu consumes right clicks before the WebView can open.
+            #[cfg(not(target_os = "macos"))]
+            let tray = {
+                let open =
+                    tauri::menu::MenuItem::with_id(app, "open", "打开面板", true, None::<&str>)?;
+                #[cfg(target_os = "linux")]
+                let quick =
+                    tauri::menu::MenuItem::with_id(app, "quick", "打开速览", true, None::<&str>)?;
+                let quit = tauri::menu::MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+                #[cfg(target_os = "linux")]
+                let menu = tauri::menu::Menu::with_items(app, &[&open, &quick, &quit])?;
+                #[cfg(not(target_os = "linux"))]
+                let menu = tauri::menu::Menu::with_items(app, &[&open, &quit])?;
+                tray.menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "open" => show(app),
+                        #[cfg(target_os = "linux")]
+                        "quick" => show_tray(app),
+                        "quit" => {
+                            if !app.state::<Arc<updater::Updates>>().installing() {
+                                app.exit(0);
                             }
-                            let scale = w.scale_factor().unwrap_or(1.0);
-                            let pos = rect.position.to_physical::<f64>(scale);
-                            let size = rect.size.to_physical::<f64>(scale);
-                            let mut x = (pos.x + size.width / 2.0 - 190.0 * scale) as i32;
-                            let mut y = (pos.y + size.height + 6.0 * scale) as i32;
-                            if let Ok(Some(m)) = w.current_monitor() {
-                                let origin = m.position();
-                                let screen = m.size();
-                                x = x
-                                    .max(origin.x)
-                                    .min(origin.x + screen.width as i32 - (380.0 * scale) as i32);
-                                y = y
-                                    .min(
-                                        origin.y + screen.height as i32
-                                            - w.outer_size()
-                                                .map(|s| s.height as i32)
-                                                .unwrap_or(520),
-                                    )
-                                    .max(origin.y);
-                            }
-                            let _ = w.set_position(PhysicalPosition::new(x, y));
-                            let _ = w.show();
-                            let _ = w.set_focus();
                         }
-                    }
-                })
-                .build(app);
+                        _ => {}
+                    })
+            };
+            let tray = tray.on_tray_icon_event(handle_tray_event).build(app);
             // A missing StatusNotifier host must not prevent the main panel from starting.
             #[cfg(target_os = "linux")]
             if let Err(error) = tray {
