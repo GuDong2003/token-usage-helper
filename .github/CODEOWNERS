@@ -1,9 +1,17 @@
-# 其余代码默认由维护者和协作者共同审核。
-# CODEOWNERS 按最后匹配的规则生效，所以默认规则必须放在最前面。
-* @ZangTengfei @mewsmart @JackGao9103 @shupivot
+# 后匹配的规则优先。普通改动由项目团队审核。
+* @CityAIClub/token-helper
 
-# 发布流程、签名配置和更新地址只由维护者审核。
+# 审核规则、发布流程、构建脚本和版本清单只由维护者审核。
 /.github/ @ZangTengfei
 /scripts/ @ZangTengfei
-/desktop/token-usage-tauri/src-tauri/tauri.conf.json @ZangTengfei
+/package.json @ZangTengfei
+/package-lock.json @ZangTengfei
+/desktop/token-usage-tauri/package.json @ZangTengfei
+/desktop/token-usage-tauri/package-lock.json @ZangTengfei
+/desktop/token-usage-tauri/scripts/build.mjs @ZangTengfei
+/desktop/token-usage-tauri/scripts/prepare.mjs @ZangTengfei
+/desktop/token-usage-tauri/src-tauri/build.rs @ZangTengfei
+/desktop/token-usage-tauri/src-tauri/Cargo.toml @ZangTengfei
+/desktop/token-usage-tauri/src-tauri/Cargo.lock @ZangTengfei
+/desktop/token-usage-tauri/src-tauri/tauri*.conf.json @ZangTengfei
 /sources.json @ZangTengfei

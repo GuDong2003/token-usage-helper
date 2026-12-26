@@ -35,7 +35,7 @@ npm run build
 - 命令行采集器位于 `public/tools`。
 - 新增来源时编辑 `sources.json`，再运行 `node scripts/sync-token-usage-sources.mjs`。`upload` 表示社区榜单是否已支持该来源：新来源先标 `false`，数据只在本机统计；社区网站的来源白名单、校验规则和数据库迁移上线后再改为 `true`，客户端才会把它纳入上传快照。社区同步的白名单和数据库规则由服务端维护者配套更新。
 
-合并由维护者负责，合并后自动发版，贡献者不需要任何发布凭证。PR 标题会进入更新说明，请按 `feat(范围): 说明` 的格式写清楚改了什么。
+普通改动由 `@CityAIClub/token-helper` 团队审核。涉及发布流程、构建配置等文件时，按 [CODEOWNERS](.github/CODEOWNERS) 由 `@ZangTengfei` 审核。只有 `@ZangTengfei` 负责合并到 `main`、手动发版和重跑发布任务。合并后自动发版，贡献者不需要任何发布凭证。PR 标题会进入更新说明，请按 `feat(范围): 说明` 的格式写清楚改了什么。
 
 提交采集问题时，请使用去标识的最小样本，例如来源、版本、字段名和 Token 分项。真实会话、提示词、账号及凭证留在本机。
 

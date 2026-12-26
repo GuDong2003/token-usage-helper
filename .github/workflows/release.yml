@@ -21,14 +21,19 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: desktop-release
+  # Unauthorised dispatches must not displace a pending release.
+  group: ${{ github.ref == 'refs/heads/main' && github.triggering_actor == 'ZangTengfei' && 'desktop-release' || github.run_id }}
   cancel-in-progress: false
 jobs:
   # Decides from the state of main, so a re-run or a later push always picks up where things stand:
   # a client version above the last v* tag is released; otherwise feat, fix or perf commits since
   # the tag get a version bump committed to main and released in this same run.
   plan:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE != 'false')
+    # A re-run retains the original actor's privileges. Check who requested it, too.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'ZangTengfei' && github.triggering_actor == 'ZangTengfei' &&
+      (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE != 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # RELEASE_BOT_TOKEN can push past main's protection, so it lives in this environment, which only
@@ -73,7 +78,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   build:
     needs: plan
-    if: needs.plan.outputs.version != ''
+    if: github.triggering_actor == 'ZangTengfei' && needs.plan.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
@@ -146,6 +151,7 @@ jobs:
   # platforms before the next begins, and re-running this job never rebuilds (rebuilt bytes would differ).
   publish:
     needs: [plan, build]
+    if: github.triggering_actor == 'ZangTengfei'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: desktop-release
